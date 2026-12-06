@@ -124,13 +124,14 @@ Para acceder desde otros dispositivos en la misma red:
 1. Encuentra tu IP local:
    - Windows: `ipconfig` (busca IPv4)
    - Mac/Linux: `ifconfig` o `ip addr`
-2. Accede desde otro dispositivo usando: `http://TU_IP:5173`
+2. En desarrollo, la interfaz está en `http://TU_IP:5173` (Vite, misma WiFi). El puerto 3000 solo es el servidor de tiempo real.
+3. En producción, después de `npm run build`, la interfaz y el servidor comparten el puerto de `npm start`.
 
 ## 🔐 Contraseña del Anfitrión
 
 La contraseña por defecto es: `Marco`
 
-Puedes cambiarla editando `src/components/Host/HostLogin.jsx`
+El servidor la comprueba. Cambiala con la variable de entorno `HOST_PASSWORD`, o editando esa constante en `server.js`.
 
 ## 🚀 Deploy en Render.com
 

@@ -8,6 +8,10 @@ import { dirname, join } from "node:path";
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
 
+const HOST_PASSWORD = process.env.HOST_PASSWORD || "Marco";
+const MAX_NAME_LENGTH = 40;
+const isProduction = process.env.NODE_ENV === "production";
+
 const app = express();
 const server = http.createServer(app);
 const io = new socketIo(server, {
@@ -20,263 +24,322 @@ const io = new socketIo(server, {
 app.use(cors());
 app.use(express.json());
 
-// Servir archivos estáticos desde public (para desarrollo)
-// En producción, Vite genera los archivos en dist/
-if (process.env.NODE_ENV === "production") {
+if (isProduction) {
   app.use(express.static(join(__dirname, "dist")));
-  // Para SPA: servir index.html en todas las rutas que no sean API
   app.get("*", (req, res) => {
     res.sendFile(join(__dirname, "dist", "index.html"));
   });
 } else {
-  app.use(express.static("public"));
+  app.get("/", (_req, res) => {
+    res.type("html").send(`<!DOCTYPE html>
+<html lang="es">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Trivia de Cumpleaños</title>
+  </head>
+  <body style="font-family: sans-serif; max-width: 36rem; margin: 3rem auto; padding: 0 1rem;">
+    <h1>Servidor de la trivia</h1>
+    <p>Este puerto solo lleva el tiempo real. La interfaz está en Vite.</p>
+    <p>Abrí <a href="http://localhost:5173">http://localhost:5173</a> en esta computadora, o <strong>http://TU_IP:5173</strong> desde el celular (misma WiFi).</p>
+  </body>
+</html>`);
+  });
 }
 
-let gameState = {
+const question = {
   currentQuestion: "",
   isQuestionActive: false,
   responses: [],
   scores: {},
   questionNumber: 0,
-  players: new Set(),
   currentTurnIndex: 0,
 };
 
+const roster = new Map();
+const hostSockets = new Set();
+
+function namesMatch(a, b) {
+  return a.localeCompare(b, "es", { sensitivity: "accent" }) === 0;
+}
+
+function findByName(name) {
+  for (const [id, player] of roster) {
+    if (namesMatch(player.name, name)) return [id, player];
+  }
+  return null;
+}
+
+function snapshot() {
+  const players = [];
+  const online = {};
+  for (const player of roster.values()) {
+    players.push(player.name);
+    online[player.name] = Boolean(player.socketId);
+  }
+  return {
+    currentQuestion: question.currentQuestion,
+    isQuestionActive: question.isQuestionActive,
+    responses: question.responses,
+    scores: question.scores,
+    questionNumber: question.questionNumber,
+    players,
+    online,
+    currentTurnIndex: question.currentTurnIndex,
+  };
+}
+
+function broadcast() {
+  io.emit("gameState", snapshot());
+}
+
+function isHost(socket) {
+  return hostSockets.has(socket.id);
+}
+
+function toScore(value, fallback) {
+  const number = Number(value);
+  if (!Number.isFinite(number)) return fallback;
+  return Math.round(number);
+}
+
+function detachSocket(socketId, exceptPlayerId) {
+  for (const [id, player] of roster) {
+    if (player.socketId === socketId && id !== exceptPlayerId) {
+      player.socketId = null;
+    }
+  }
+}
+
 io.on("connection", (socket) => {
-  console.log("Usuario conectado:", socket.id);
+  socket.emit("gameState", snapshot());
 
-  // Enviar estado actual al nuevo cliente
-  socket.emit("gameState", {
-    ...gameState,
-    players: Array.from(gameState.players),
-  });
-
-  // Registrar jugador
-  socket.on("registerPlayer", (name) => {
-    gameState.players.add(name);
-    if (!gameState.scores[name]) {
-      gameState.scores[name] = 0;
+  socket.on("hostAuth", (password) => {
+    if (password === HOST_PASSWORD) {
+      hostSockets.add(socket.id);
+      socket.emit("hostAuthResult", { ok: true });
+    } else {
+      hostSockets.delete(socket.id);
+      socket.emit("hostAuthResult", { ok: false });
     }
-    io.emit("gameState", {
-      ...gameState,
-      players: Array.from(gameState.players),
-    });
-    console.log("Jugador registrado:", name);
   });
 
-  // Iniciar pregunta
-  socket.on("startQuestion", (question) => {
-    gameState.questionNumber++;
-    gameState.currentQuestion = question;
-    gameState.isQuestionActive = true;
-    gameState.responses = [];
-    gameState.currentTurnIndex = 0;
+  socket.on("registerPlayer", (data) => {
+    const name = String(data?.name || "").trim();
+    const playerId = String(data?.playerId || "").trim();
+    if (!name || !playerId || name.length > MAX_NAME_LENGTH) {
+      socket.emit("registerError", { reason: "invalid" });
+      return;
+    }
 
-    io.emit("gameState", {
-      ...gameState,
-      players: Array.from(gameState.players),
-    });
-    console.log("Nueva pregunta:", question);
+    const sameName = findByName(name);
+    if (sameName && sameName[0] !== playerId) {
+      socket.emit("registerError", { reason: "nameTaken" });
+      return;
+    }
+
+    detachSocket(socket.id, playerId);
+
+    const current = roster.get(playerId);
+    if (current && !namesMatch(current.name, name)) {
+      const oldName = current.name;
+      current.name = name;
+      current.socketId = socket.id;
+      const score = question.scores[oldName] || 0;
+      delete question.scores[oldName];
+      question.scores[name] = score;
+      question.responses.forEach((response) => {
+        if (response.name === oldName) response.name = name;
+      });
+      broadcast();
+      io.emit("playerNameChanged", { oldName, newName: name, playerId });
+      socket.emit("registerOk", { name, playerId });
+      return;
+    }
+
+    roster.set(playerId, { name: current?.name || name, socketId: socket.id });
+    if (question.scores[name] == null) question.scores[name] = 0;
+    broadcast();
+    socket.emit("registerOk", { name: current?.name || name, playerId });
   });
 
-  // Respuesta de jugador
-  socket.on("playerResponse", (data) => {
-    if (!gameState.isQuestionActive) return;
+  socket.on("playerResponse", () => {
+    if (!question.isQuestionActive) return;
+    let playerName = null;
+    for (const player of roster.values()) {
+      if (player.socketId === socket.id) {
+        playerName = player.name;
+        break;
+      }
+    }
+    if (!playerName) return;
+    if (question.responses.some((response) => response.name === playerName)) return;
 
-    // Verificar que no haya respondido ya
-    const alreadyResponded = gameState.responses.find(
-      (r) => r.name === data.name
-    );
-    if (alreadyResponded) return;
-
-    const response = {
-      name: data.name,
+    question.responses.push({
+      name: playerName,
       timestamp: Date.now(),
-      status: "waiting", // waiting, correct, incorrect
-    };
-
-    gameState.responses.push(response);
-    gameState.responses.sort((a, b) => a.timestamp - b.timestamp);
-
-    io.emit("gameState", {
-      ...gameState,
-      players: Array.from(gameState.players),
+      status: "waiting",
     });
-    console.log("Respuesta de:", data.name);
+    question.responses.sort((a, b) => a.timestamp - b.timestamp);
+    broadcast();
   });
 
-  // Marcar respuesta como correcta
+  socket.on("startQuestion", (text) => {
+    if (!isHost(socket)) return;
+    const questionText = String(text || "").trim();
+    if (!questionText) return;
+    question.questionNumber += 1;
+    question.currentQuestion = questionText;
+    question.isQuestionActive = true;
+    question.responses = [];
+    question.currentTurnIndex = 0;
+    broadcast();
+  });
+
   socket.on("markCorrect", (data) => {
-    const response = gameState.responses.find((r) => r.name === data.name);
-    if (response) {
-      response.status = "correct";
-      const points = data.points || 1;
-      gameState.scores[data.name] = (gameState.scores[data.name] || 0) + points;
-
-      // Cerrar pregunta automáticamente
-      gameState.isQuestionActive = false;
-      gameState.currentTurnIndex = 0;
-
-      io.emit("gameState", {
-        ...gameState,
-        players: Array.from(gameState.players),
-      });
-      console.log("Respuesta correcta:", data.name, "+", points, "pts");
-    }
+    if (!isHost(socket)) return;
+    const response = question.responses.find((item) => item.name === data?.name);
+    if (!response || response.status !== "waiting") return;
+    response.status = "correct";
+    const points = data?.points === 2 ? 2 : 1;
+    question.scores[data.name] = (question.scores[data.name] || 0) + points;
+    question.isQuestionActive = false;
+    question.currentTurnIndex = 0;
+    broadcast();
   });
 
-  // Marcar respuesta como incorrecta
   socket.on("markIncorrect", (name) => {
-    const response = gameState.responses.find((r) => r.name === name);
-    if (response) {
-      response.status = "incorrect";
-      gameState.currentTurnIndex++;
-
-      io.emit("gameState", {
-        ...gameState,
-        players: Array.from(gameState.players),
-      });
-      console.log("Respuesta incorrecta:", name);
-    }
+    if (!isHost(socket)) return;
+    const response = question.responses.find((item) => item.name === name);
+    if (!response || response.status !== "waiting") return;
+    response.status = "incorrect";
+    question.currentTurnIndex += 1;
+    broadcast();
   });
 
-  // Cerrar pregunta
   socket.on("endQuestion", () => {
-    gameState.isQuestionActive = false;
-    gameState.currentTurnIndex = 0;
-
-    io.emit("gameState", {
-      ...gameState,
-      players: Array.from(gameState.players),
-    });
-    console.log("Pregunta cerrada");
+    if (!isHost(socket)) return;
+    question.isQuestionActive = false;
+    question.currentTurnIndex = 0;
+    broadcast();
   });
 
-  // Reiniciar juego
   socket.on("resetGame", () => {
-    const players = gameState.players;
-    gameState = {
-      currentQuestion: "",
-      isQuestionActive: false,
-      responses: [],
-      scores: {},
-      questionNumber: 0,
-      players: players,
-      currentTurnIndex: 0,
-    };
-
-    // Reiniciar puntos de jugadores existentes
-    Array.from(players).forEach((player) => {
-      gameState.scores[player] = 0;
-    });
-
-    io.emit("gameState", {
-      ...gameState,
-      players: Array.from(gameState.players),
-    });
-    console.log("Juego reiniciado");
+    if (!isHost(socket)) return;
+    question.currentQuestion = "";
+    question.isQuestionActive = false;
+    question.responses = [];
+    question.scores = {};
+    question.questionNumber = 0;
+    question.currentTurnIndex = 0;
+    for (const player of roster.values()) {
+      question.scores[player.name] = 0;
+    }
+    broadcast();
   });
 
-  // Quitar todos los jugadores
   socket.on("removeAllPlayers", () => {
-    gameState.players = new Set();
-    gameState.scores = {};
-    gameState.responses = [];
-    gameState.isQuestionActive = false;
-    gameState.currentQuestion = "";
-    gameState.questionNumber = 0;
-    gameState.currentTurnIndex = 0;
-
-    io.emit("gameState", {
-      ...gameState,
-      players: Array.from(gameState.players),
-    });
-    console.log("Todos los jugadores eliminados");
+    if (!isHost(socket)) return;
+    roster.clear();
+    question.scores = {};
+    question.responses = [];
+    question.isQuestionActive = false;
+    question.currentQuestion = "";
+    question.questionNumber = 0;
+    question.currentTurnIndex = 0;
+    broadcast();
   });
 
-  // Eliminar jugador individual
   socket.on("removePlayer", (name) => {
-    gameState.players.delete(name);
-    delete gameState.scores[name];
-    gameState.responses = gameState.responses.filter((r) => r.name !== name);
-
-    io.emit("gameState", {
-      ...gameState,
-      players: Array.from(gameState.players),
-    });
-    console.log("Jugador eliminado:", name);
+    if (!isHost(socket)) return;
+    const found = findByName(String(name || ""));
+    if (!found) return;
+    roster.delete(found[0]);
+    delete question.scores[found[1].name];
+    question.responses = question.responses.filter(
+      (response) => response.name !== found[1].name
+    );
+    broadcast();
   });
 
-  // Actualizar jugador (nombre y/o puntos)
   socket.on("updatePlayer", (data) => {
-    const { oldName, newName, newScore } = data;
-
-    // Si cambió el nombre
-    if (oldName !== newName) {
-      gameState.players.delete(oldName);
-      gameState.players.add(newName);
-
-      // Preservar los puntos existentes si newScore no se proporciona
-      const currentScore = gameState.scores[oldName] || 0;
-      delete gameState.scores[oldName];
-      // Si newScore es undefined, mantener el score actual; si se proporciona, usar el nuevo
-      gameState.scores[newName] =
-        newScore !== undefined ? newScore : currentScore;
-
-      // Actualizar respuestas
-      gameState.responses.forEach((r) => {
-        if (r.name === oldName) r.name = newName;
-      });
-
-      // Emitir evento específico para notificar el cambio de nombre a todos los clientes
-      io.emit("playerNameChanged", {
-        oldName: oldName,
-        newName: newName,
-      });
-    } else if (newScore !== undefined) {
-      // Solo cambió el puntaje - solo actualizar si se proporciona un valor
-      gameState.scores[newName] = newScore;
+    const oldName = String(data?.oldName || "").trim();
+    const newName = String(data?.newName || "").trim();
+    const found = findByName(oldName);
+    if (!found || !newName || newName.length > MAX_NAME_LENGTH) {
+      socket.emit("updatePlayerResult", { ok: false, reason: "invalid" });
+      return;
     }
 
-    io.emit("gameState", {
-      ...gameState,
-      players: Array.from(gameState.players),
-    });
-    console.log(
-      "Jugador actualizado:",
-      oldName,
-      "->",
-      newName,
-      "Puntos:",
-      newScore
-    );
+    const [playerId, player] = found;
+    const host = isHost(socket);
+    const self = player.socketId === socket.id;
+    if (!host && !self) {
+      socket.emit("updatePlayerResult", { ok: false, reason: "forbidden" });
+      return;
+    }
+
+    if (!namesMatch(oldName, newName)) {
+      const taken = findByName(newName);
+      if (taken && taken[0] !== playerId) {
+        socket.emit("updatePlayerResult", { ok: false, reason: "nameTaken" });
+        return;
+      }
+      const currentScore = question.scores[player.name] || 0;
+      delete question.scores[player.name];
+      question.scores[newName] = host
+        ? toScore(data?.newScore, currentScore)
+        : currentScore;
+      question.responses.forEach((response) => {
+        if (response.name === player.name) response.name = newName;
+      });
+      const previousName = player.name;
+      player.name = newName;
+      broadcast();
+      io.emit("playerNameChanged", { oldName: previousName, newName, playerId });
+      socket.emit("updatePlayerResult", { ok: true, name: newName });
+      return;
+    }
+
+    if (host && data?.newScore !== undefined) {
+      question.scores[player.name] = toScore(data.newScore, question.scores[player.name] || 0);
+    }
+    broadcast();
+    socket.emit("updatePlayerResult", { ok: true, name: player.name });
+  });
+
+  socket.on("leavePlayer", () => {
+    for (const player of roster.values()) {
+      if (player.socketId === socket.id) player.socketId = null;
+    }
+    broadcast();
   });
 
   socket.on("disconnect", () => {
-    console.log("Usuario desconectado:", socket.id);
+    hostSockets.delete(socket.id);
+    for (const player of roster.values()) {
+      if (player.socketId === socket.id) player.socketId = null;
+    }
+    broadcast();
   });
 });
 
 const PORT = process.env.PORT || 3000;
-server.listen(PORT, () => {
+server.listen(PORT, "0.0.0.0", () => {
+  if (isProduction) {
+    console.log(`
+Trivia lista en el puerto ${PORT}
+
+Desde otros dispositivos, en la misma WiFi:
+1. Windows: ipconfig (IPv4). Mac/Linux: ipconfig o ip addr
+2. Abrí http://TU_IP:${PORT}
+`);
+    return;
+  }
+
   console.log(`
-╔════════════════════════════════════════╗
-║   🎉 SERVIDOR DE TRIVIA INICIADO 🎉   ║
-╚════════════════════════════════════════╝
-
-Puerto: ${PORT}
-
-Para conectarse desde otros dispositivos:
-1. Asegúrate de estar en la misma red WiFi
-2. Encuentra tu IP local:
-   - Windows: ipconfig (busca IPv4)
-   - Mac/Linux: ifconfig o ip addr
-   
-3. Abre en el navegador:
-   http://TU_IP:${PORT}
-   
-Ejemplo: http://192.168.1.100:${PORT}
-
-Presiona Ctrl+C para detener el servidor
-  `);
+Servidor de tiempo real en el puerto ${PORT}
+La interfaz de React está en http://TU_IP:5173 (npm run dev).
+Este puerto no sirve la app.
+`);
 });

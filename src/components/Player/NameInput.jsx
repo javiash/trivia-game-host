@@ -1,80 +1,92 @@
-import { useState } from 'react';
-import { useGame } from '../../context/GameContext';
+import { useState } from "react";
+import { ConnectionStatus } from "../ConnectionStatus";
+import { useGame } from "../../context/GameContext";
 
 export function NameInput() {
   const {
     setPlayerName,
     setPreviousPlayerName,
-    setHasResponded,
     setMode,
     registerPlayer,
     updatePlayer,
-    gameState,
     previousPlayerName,
+    nameError,
+    setNameError,
+    connection,
+    forgetPlayerName,
   } = useGame();
-  const [name, setName] = useState('');
+  const [name, setName] = useState(previousPlayerName || "");
 
-  const handleSubmit = (e) => {
-    e.preventDefault();
-    if (name.trim()) {
-      const newName = name.trim();
+  const handleSubmit = (event) => {
+    event.preventDefault();
+    const newName = name.trim();
+    if (!newName || connection !== "connected") return;
 
-      // Si había un nombre anterior y es diferente, actualizar en lugar de registrar uno nuevo
-      if (previousPlayerName && previousPlayerName !== newName) {
-        const currentScore = gameState.scores[previousPlayerName] || 0;
-        updatePlayer(previousPlayerName, newName, currentScore);
-      } else if (previousPlayerName === newName) {
-        // Si el nombre es el mismo que tenía, solo restaurar (no hacer nada en el servidor)
-      } else if (!previousPlayerName) {
-        // Si no había nombre anterior, registrar como nuevo jugador
-        registerPlayer(newName);
-      }
-
-      setPreviousPlayerName('');
-      setPlayerName(newName);
-      setHasResponded(false);
+    if (previousPlayerName && previousPlayerName !== newName) {
+      updatePlayer(previousPlayerName, newName);
+      return;
     }
+
+    if (previousPlayerName === newName) {
+      setPlayerName(newName);
+      setPreviousPlayerName("");
+      return;
+    }
+
+    registerPlayer(newName);
   };
 
   return (
-    <div className="min-h-screen bg-gradient-to-br from-blue-600 via-cyan-500 to-teal-400 flex items-center justify-center p-4">
-      <div className="bg-white rounded-3xl shadow-2xl p-8 max-w-md w-full">
+    <div className="party-bg-player flex items-center justify-center p-4">
+      <div className="party-card p-8 max-w-md w-full">
         <div className="text-center mb-6">
           <div className="text-6xl mb-4">👤</div>
-          <h2 className="text-3xl font-bold text-gray-800 mb-2">¡Bienvenido!</h2>
+          <h2 className="party-title text-3xl mb-2">¡Bienvenido!</h2>
           <p className="text-gray-600">Ingresa tu nombre para jugar</p>
         </div>
+
+        {nameError && (
+          <div className="mb-4 p-3 bg-red-100 border border-red-400 text-red-700 rounded-xl text-sm text-center">
+            {nameError}
+          </div>
+        )}
 
         <form onSubmit={handleSubmit}>
           <input
             type="text"
             value={name}
-            onChange={(e) => setName(e.target.value)}
+            onChange={(event) => {
+              setName(event.target.value);
+              if (nameError) setNameError("");
+            }}
             placeholder="Tu nombre"
+            maxLength={40}
             className="w-full px-4 py-3 border-2 border-gray-300 rounded-xl mb-4 focus:border-blue-500 focus:outline-none text-lg"
             autoFocus
           />
 
           <button
             type="submit"
-            className="w-full bg-gradient-to-r from-blue-500 to-cyan-500 text-white py-3 rounded-xl font-semibold text-lg hover:shadow-lg transition-all"
+            disabled={connection !== "connected"}
+            className="press w-full bg-gradient-to-r from-blue-500 to-cyan-500 text-white py-3 rounded-xl font-semibold text-lg hover:shadow-lg disabled:opacity-50"
           >
-            Entrar al Juego
+            Entrar al juego
           </button>
         </form>
 
         <button
           onClick={() => {
-            setMode('choose');
-            setPreviousPlayerName('');
-            setPlayerName('');
+            setMode("choose");
+            forgetPlayerName();
+            setNameError("");
           }}
-          className="w-full mt-3 px-4 py-2 bg-gray-200 rounded-lg text-gray-700 hover:bg-gray-300"
+          className="press w-full mt-3 px-4 py-2 bg-gray-200 rounded-xl text-gray-700 hover:bg-gray-300"
         >
           Volver
         </button>
+
+        <ConnectionStatus className="justify-center mt-6" />
       </div>
     </div>
   );
 }
-

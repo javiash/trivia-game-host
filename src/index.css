@@ -2,3 +2,30 @@
 @tailwind components;
 @tailwind utilities;
 
+@layer base {
+  body {
+    @apply font-sans antialiased text-gray-800;
+  }
+}
+
+@layer components {
+  .party-bg {
+    @apply min-h-screen bg-gradient-to-br from-purple-600 via-pink-500 to-orange-400;
+  }
+
+  .party-bg-player {
+    @apply min-h-screen bg-gradient-to-br from-blue-600 via-cyan-500 to-teal-400;
+  }
+
+  .party-card {
+    @apply bg-white rounded-3xl shadow-2xl;
+  }
+
+  .party-title {
+    @apply font-display font-bold tracking-tight text-gray-800;
+  }
+
+  .press {
+    @apply touch-manipulation transition-transform active:scale-95;
+  }
+}
